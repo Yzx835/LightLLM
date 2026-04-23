@@ -32,7 +32,6 @@ from torch.multiprocessing.reductions import reduce_tensor
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-_DBG_PREFIX = "[BucketedWeightTransfer]"
 
 def get_device_uuid(device_id: int) -> str:
     from vllm.platforms import current_platform
@@ -154,21 +153,12 @@ class BucketedWeightSender:
         from verl.workers.rollout.utils import ensure_async_iterator
 
         try:
-            print(
-                f"{_DBG_PREFIX} Sender.async_send_weights start "
-                f"zmq_handle={self.zmq_handle} bucket_size_mb={self.bucket_size_mb} use_shm={self.use_shm}"
-            )
             self._init_socket()
             self._init_buffer()
-            print(
-                f"{_DBG_PREFIX} Sender buffer ready "
-                f"buffer_shape={tuple(self.buffer.shape)} buffer_device={self.buffer.device}"
-            )
 
             # send bucket weights
             offset = 0
             bucket_meta: dict[str, TensorMetadata] = {}
-            bucket_idx = 0
             # dtype = PrecisionType.to_dtype(self.config.dtype)
             async for name, weight in ensure_async_iterator(weights):
                 # model parameters are in fp32 full precision
@@ -181,15 +171,10 @@ class BucketedWeightSender:
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size:
                     torch.cuda.synchronize()
-                    print(
-                        f"{_DBG_PREFIX} Sender flush bucket_idx={bucket_idx} "
-                        f"n_tensors={len(bucket_meta)} used_bytes={offset} is_last=False"
-                    )
                     self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
                     self.socket.recv()
                     bucket_meta = {}
                     offset = 0
-                    bucket_idx += 1
 
                 # TODO: slice embedding layer weight into chunks
                 assert offset + weight.nbytes <= self.bucket_size, (
@@ -202,41 +187,28 @@ class BucketedWeightSender:
                     "dtype": weight.dtype,
                     "offset": offset,
                 }
-                print(
-                    f"{_DBG_PREFIX} Sender pack tensor name={name} shape={tuple(weight.shape)} "
-                    f"dtype={weight.dtype} nbytes={weight.nbytes} offset={offset}"
-                )
                 self.buffer[offset : offset + weight.nbytes].copy_(weight.view(-1).view(torch.uint8), non_blocking=True)
                 offset += weight.nbytes
 
             # send the last bucket
             torch.cuda.synchronize()
-            print(
-                f"{_DBG_PREFIX} Sender flush bucket_idx={bucket_idx} "
-                f"n_tensors={len(bucket_meta)} used_bytes={offset} is_last=True"
-            )
             self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
             self.socket.recv()
-            print(f"{_DBG_PREFIX} Sender.async_send_weights done")
         finally:
-            print(f"{_DBG_PREFIX} Sender._cleanup")
             self._cleanup()
 
     def _init_socket(self):
         """Initialize ZMQ REQ socket and bind."""
-        print(f"{_DBG_PREFIX} Sender._init_socket bind REQ {self.zmq_handle}")
         self.socket = self.zmq_context.socket(zmq.REQ)
         self.socket.bind(self.zmq_handle)
 
     def _init_buffer(self):
         """build communication buffer"""
-        print(f"{_DBG_PREFIX} Sender._init_buffer use_shm={self.use_shm} bucket_bytes={self.bucket_size}")
         buffer, shm = None, None
         if not self.use_shm:
             buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
             handle = reduce_tensor(buffer)
             self.socket.send_pyobj(handle)
-            print(f"{_DBG_PREFIX} Sender._init_buffer sent CUDA IPC handle, waiting recv")
         else:
             import uuid
 
@@ -247,10 +219,8 @@ class BucketedWeightSender:
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
             self.socket.send_pyobj(comm_metadata)
-            print(f"{_DBG_PREFIX} Sender._init_buffer sent shm metadata name={shm_name} size={self.bucket_size}")
 
         self.socket.recv()
-        print(f"{_DBG_PREFIX} Sender._init_buffer peer ack recv done")
         self.buffer = buffer
         self.shm = shm
 
@@ -307,23 +277,12 @@ class BucketedWeightReceiver:
             on_bucket_received: Callback function(weight_dict: dict[str, torch.Tensor]) called per bucket.
         """
         try:
-            print(
-                f"{_DBG_PREFIX} Receiver.receive_weights start "
-                f"zmq_handle={self.zmq_handle} device={self.device} use_shm={self.use_shm}"
-            )
             self._init_socket()
             self._init_buffer()
 
             # receive bucket and update weights
-            recv_bucket_idx = 0
             while True:
                 metadata = self.socket.recv_pyobj()
-                n_keys = len(metadata["bucket_meta"])
-                is_last = metadata["is_last"]
-                print(
-                    f"{_DBG_PREFIX} Receiver got bucket recv_bucket_idx={recv_bucket_idx} "
-                    f"n_tensors={n_keys} is_last={is_last}"
-                )
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset = meta["shape"], meta["dtype"], meta["offset"]
@@ -337,56 +296,33 @@ class BucketedWeightReceiver:
                     else:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))
-                    # print(
-                    #     f"{_DBG_PREFIX} Receiver unpack name={name} shape={tuple(shape)} dtype={dtype} "
-                    #     f"offset={offset} size_bytes={size} tensor_device={tensor.device}"
-                    # )
                 torch.cuda.synchronize()
                 self.socket.send(b"")
-                print(f"{_DBG_PREFIX} Receiver calling on_bucket_received n_tensors={len(weights)}")
                 on_bucket_received(dict(weights))
                 del weights, tensor
-                recv_bucket_idx += 1
                 if metadata["is_last"]:
-                    print(f"{_DBG_PREFIX} Receiver.receive_weights last bucket processed, exit loop")
                     break
-            print(f"{_DBG_PREFIX} Receiver.receive_weights done")
         finally:
-            print(f"{_DBG_PREFIX} Receiver._cleanup")
             self._cleanup()
 
     def _init_socket(self):
         """Initialize ZMQ REP socket and connect."""
-        print(f"{_DBG_PREFIX} Receiver._init_socket connect REP {self.zmq_handle}")
         self.socket = self.zmq_context.socket(zmq.REP)
         self.socket.connect(self.zmq_handle)
 
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
-        print(
-            f"{_DBG_PREFIX} Receiver._init_buffer waiting comm_metadata "
-            f"zmq_handle={self.zmq_handle} use_shm={self.use_shm} device={self.device}"
-        )
         comm_metadata = self.socket.recv_pyobj()
         buffer, shm = None, None
         if not self.use_shm:
             handle = comm_metadata
             buffer = rebuild_ipc(handle, self.device.index)
-            print(
-                f"{_DBG_PREFIX} Receiver._init_buffer IPC buffer "
-                f"dtype={buffer.dtype} shape={tuple(buffer.shape)} device={buffer.device}"
-            )
             assert buffer.dtype == torch.uint8
         else:
             shm_name = comm_metadata["name"]
             shm_size = comm_metadata["size"]
             buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
-            print(
-                f"{_DBG_PREFIX} Receiver._init_buffer SHM buffer "
-                f"name={shm_name} size={shm_size} dtype={buffer.dtype} shape={tuple(buffer.shape)}"
-            )
         self.socket.send(b"")
-        print(f"{_DBG_PREFIX} Receiver._init_buffer ack sent to sender")
         self.buffer = buffer
         self.shm = shm
 

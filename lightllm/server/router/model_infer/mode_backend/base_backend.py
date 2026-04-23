@@ -561,8 +561,6 @@ class ModeBackend:
             use_shm = request.use_shm
             recv_device = torch.device("cuda", self.current_device_id)
 
-            print(f"update_weights_from_ipc: zmq_handle={zmq_handle}, use_shm={use_shm}, device={recv_device}")
-
             bucketed_weight_receiver = BucketedWeightReceiver(
                 zmq_handle=zmq_handle, device=recv_device, use_shm=use_shm
             )
